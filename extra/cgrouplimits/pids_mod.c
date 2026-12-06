@@ -1090,6 +1090,24 @@ module_param_named(route, ctl_route, uint, 0444);
 MODULE_PARM_DESC(ctl_route,
 		 "0 auto (inline 优先, kprobe 兜底), 1 inline only, 2 kprobe only");
 
+/*
+ * 三星 RKP 用管理程序把内核正文设为只读，inline 原语的正文写在 EL2 fault，
+ * 设备在还没来得及报告失败前就 watchdog 复位 —— auto 的"装不上再退回"在这里
+ * 不成立，尝试本身就是复位。所以在装 inline 之前先探测 kdp_enable（三星专有
+ * 符号），命中就把路由钉死到 kprobe（下断点，不写正文）。非三星内核解析不到
+ * 该符号，什么都不改。显式 route=1 也会被盖掉：那在 RKP 上必然复位。
+ */
+static void ctl_route_guard_rkp(void)
+{
+	unsigned long addr = kallrecon_klp ? kallrecon_klp("kdp_enable") : 0;
+
+	if (addr && *(bool *)addr && ctl_route != 2) {
+		pids_info("Samsung RKP detected; pinning route to kprobe (was %u)\n",
+			  ctl_route);
+		ctl_route = 2;
+	}
+}
+
 static unsigned long __nocfi ctl_hk_resolve_cb(const char *name)
 {
 	if (!kallrecon_klp)
@@ -1159,7 +1177,9 @@ static int __init droid_lkm_pids_init(void)
 	ctl_probe_one(&ctl_subtree_probe, "cgroup_subtree_control_write",
 		      ctl_subtree_pre, &ctl_live_subtree);
 
-	/* B2：fork 拦截，只在布局校验通过时装 */
+	/* B2：fork 拦截，只在布局校验通过时装。先按 RKP 把路由钉死，
+	 * 否则 auto 会先试 inline，在三星上那一下就是复位。 */
+	ctl_route_guard_rkp();
 	if (ctl_layout_ok) {
 		ctl_install_can_fork();
 		ctl_install_post_fork();
