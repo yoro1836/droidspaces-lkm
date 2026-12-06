@@ -1,0 +1,169 @@
+diff --git a/glue/vendor_kernel_syscalls.c b/glue/vendor_kernel_syscalls.c
+index 9334b4c..711eb6d 100644
+--- a/glue/vendor_kernel_syscalls.c
++++ b/glue/vendor_kernel_syscalls.c
+@@ -13,6 +13,9 @@
+ #include <linux/pid.h>
+ #include <linux/pid_namespace.h>
+ #include <linux/reboot.h>
++#include <linux/cred.h>
++#include <linux/key.h>
++#include <linux/user_namespace.h>
+ #include <uapi/linux/sched.h>
+ #include <asm/ptrace.h>
+ 
+@@ -360,6 +363,114 @@ static long vendor_kernel_hook_vfork(const struct pt_regs *regs)
+ 	return ret;
+ }
+ 
++/*
++ * Samsung KDP (RKP credential protection). On a kernel built with
++ * CONFIG_KDP_CRED the vendor copy_creds() seals every child's cred into
++ * EL2-protected, read-only memory with
++ * prepare_ro_creds(new, CMD_COPY_CREDS, p). This module strips CLONE_NEWUSER
++ * before the native fork, so that seal lands with no user namespace in the
++ * cred, and the copy_namespaces hook below then builds the vendored user ns
++ * by writing cred->user_ns (set_cred_user_ns, inside vns_create_user_ns)
++ * straight into the already-sealed cred. That write faults at EL2 and the
++ * watchdog resets the phone.
++ *
++ * The device's config (CONFIG_KDP_CRED, CONFIG_USER_NS) is not the config this
++ * module is compiled against (generic GKI DDK, both off), so this cannot be a
++ * compile-time #ifdef: it would be dropped and never run on the Samsung
++ * device that needs it. It is detected at runtime instead, by resolving the
++ * vendor's kdp_enable flag and prepare_ro_creds. On any kernel without them
++ * the path stays off and nothing changes.
++ *
++ * The fix moves the user-ns creation to the copy_creds stage, onto the fresh
++ * unsealed cred, before the seal, exactly as the vendor's own
++ * copy_creds(CLONE_NEWUSER) path does. The seal hands back a new cred object,
++ * so the port's cred->user_ns accounting entry is moved off the pre-seal cred
++ * and onto the sealed one.
++ */
++#define VNS_KDP_CMD_COPY_CREDS 0
++
++static bool vns_kdp_resolved;
++static bool vns_kdp_on;
++static struct cred *(*vns_kdp_prepare_ro_creds)(struct cred *old, int cmd, u64 p);
++static long (*vns_kdp_inc_rlimit_ucounts)(struct ucounts *ucounts, int type, long v);
++
++static bool vns_kdp_active(void)
++{
++	if (!READ_ONCE(vns_kdp_resolved)) {
++		bool *enable = (bool *)shadow_hook_resolve("kdp_enable");
++		void *ro = (void *)shadow_hook_resolve("prepare_ro_creds");
++		void *inc = (void *)shadow_hook_resolve("inc_rlimit_ucounts");
++
++		vns_kdp_prepare_ro_creds = ro;
++		vns_kdp_inc_rlimit_ucounts = inc;
++		WRITE_ONCE(vns_kdp_on, enable && *enable && ro && inc &&
++					real_prepare_creds);
++		WRITE_ONCE(vns_kdp_resolved, true);
++	}
++	return READ_ONCE(vns_kdp_on);
++}
++
++/*
++ * copy_creds() for a CLONE_NEWUSER fork on a KDP kernel: the vendor's own
++ * sequence, with the vendored create_user_ns, so the user ns is in the cred
++ * before the seal. CLONE_NEWUSER and CLONE_THREAD are mutually exclusive
++ * (the clone hooks reject the pair), so the thread-keyring install the vendor
++ * path keeps for the THREAD case never applies here.
++ */
++static int vns_kdp_copy_creds_newuser(struct task_struct *task)
++{
++	struct cred *new, *sealed;
++	struct user_namespace *ns;
++	int ret;
++
++#ifdef CONFIG_KEYS_REQUEST_CACHE
++	task->cached_requested_key = NULL;
++#endif
++	new = real_prepare_creds();
++	if (!new)
++		return -ENOMEM;
++	/*
++	 * Account the parent user ns on the fresh cred first: create_user_ns
++	 * hands that reference to the new ns as its parent link, so without it
++	 * freeing the new ns later underflows the parent's refcount.
++	 */
++	ret = vns_user_ns_cred_get(new);
++	if (ret)
++		goto put;
++	ret = vns_create_user_ns(new);
++	if (ret)
++		goto put;
++	ret = set_cred_ucounts(new);
++	if (ret)
++		goto put;
++#ifdef CONFIG_KEYS
++	if (new->thread_keyring) {
++		key_put(new->thread_keyring);
++		new->thread_keyring = NULL;
++	}
++	key_put(new->process_keyring);
++	new->process_keyring = NULL;
++#endif
++	/*
++	 * The seal returns a new cred object. Pull the ns accounting entry off
++	 * the unsealed cred before put_cred(new) below frees it, and re-attach
++	 * it to the sealed cred, or the put would drop the ns the sealed cred
++	 * now carries (use-after-free on cred->user_ns).
++	 */
++	ns = vns_user_ns_cred_detach(new);
++	sealed = vns_kdp_prepare_ro_creds(new, VNS_KDP_CMD_COPY_CREDS,
++					  (u64)(uintptr_t)task);
++	task->cred = task->real_cred = sealed;
++	if (ns)
++		vns_user_ns_cred_adopt(sealed, ns, false);
++	vns_kdp_inc_rlimit_ucounts(sealed->ucounts, UCOUNT_RLIMIT_NPROC, 1);
++	put_cred(new);
++	return 0;
++put:
++	put_cred(new);
++	return ret;
++}
++
+ static int vendor_kernel_hook_copy_namespaces(
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+ 	u64 flags,
+@@ -384,9 +495,16 @@ static int vendor_kernel_hook_copy_namespaces(
+ 		err = vns_user_ns_cred_get(task->cred);
+ 		if (err)
+ 			return err;
+-		err = vns_create_user_ns((struct cred *)task->cred);
+-		if (err)
+-			return err;
++		/*
++		 * On a KDP kernel the user ns was built in copy_creds, before
++		 * the cred was sealed; writing it into the sealed cred here
++		 * would fault at EL2 and reset the device.
++		 */
++		if (!vns_kdp_active()) {
++			err = vns_create_user_ns((struct cred *)task->cred);
++			if (err)
++				return err;
++		}
+ 	}
+ 
+ 	new_nsproxy = vns_copy_namespaces(vns_flags, task);
+@@ -406,11 +524,15 @@ static int vendor_kernel_hook_copy_creds(
+ {
+ 	int err;
+ 
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+-	err = real_copy_creds(task, clone_flags);
+-#else
++	/*
++	 * A KDP kernel seals the child cred here; a CLONE_NEWUSER fork must get
++	 * its user ns into the cred before that seal, so take over the whole
++	 * sequence for that case. Every other fork keeps the native path.
++	 */
++	if (vns_kdp_active() && (vns_semundo_clone_flags() & CLONE_NEWUSER))
++		return vns_kdp_copy_creds_newuser(task);
++
+ 	err = real_copy_creds(task, clone_flags);
+-#endif
+ 	if (err)
+ 		return err;
+ 	return vns_user_ns_cred_get(task->cred);
