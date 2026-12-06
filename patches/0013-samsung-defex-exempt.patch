@@ -1,3 +1,135 @@
+diff --git a/glue/vendor_kernel_defex.c b/glue/vendor_kernel_defex.c
+new file mode 100644
+index 0000000..350ee09
+--- /dev/null
++++ b/glue/vendor_kernel_defex.c
+@@ -0,0 +1,126 @@
++// Public Domain since creation (AI-generated; no copyright subsists; not CC0).
++/*
++ * vendor_kernel_defex.c - Samsung DEFEX exemption for tasks in container
++ * pid namespaces. This is NEW code (not vendored from kernel-common).
++ *
++ * task_defex_enforce() kills a task whose euid climbs above the credentials
++ * DEFEX recorded for it, which is every setuid exec (su, sudo) inside a
++ * container. This places a kprobe at its entry and clears its task argument
++ * so the check is skipped, but only for the calling task and only while it
++ * runs in a pid namespace this module created: a vendored pid namespace
++ * carries our own vns_pidns_operations, so the test cannot be satisfied by
++ * any namespace the host set up. task_defex_enforce() returns its allow
++ * default on a NULL task. Android tasks in the initial pid namespace keep
++ * full DEFEX enforcement, and no other task's enforcement is touched. On a
++ * kernel without DEFEX the symbol is absent and the probe is simply skipped.
++ *
++ * Why this is a separate object, not part of vendor_kernel_syscalls.c
++ * -------------------------------------------------------------------
++ * vns_defex_pre() is a struct kprobe .pre_handler: the CFI-instrumented
++ * kernel calls it back indirectly from aggr_pre_handler(), so it must keep
++ * its KCFI type-hash prefix. vendor_kernel_syscalls.o is in the Makefile's
++ * VNS_CFI_UNSAFE_OBJS list (whole-object -fsanitize=cfi removal), which
++ * strips that prefix; a kprobe handler built there faults the moment it
++ * fires ("CFI failure at aggr_pre_handler+... target: vns_defex_pre+...",
++ * observed as a watchdog reset on a Galaxy S24). This object keeps normal
++ * CFI instrumentation so the handler stays a valid indirect-call target;
++ * only vns_defex_install()/_remove(), which call register_kprobe() through
++ * a resolved pointer, are marked __nocfi individually.
++ */
++#include <linux/kernel.h>
++#include <linux/kprobes.h>
++#include <linux/pid_namespace.h>
++#include <linux/sched.h>
++#include <linux/moduleparam.h>
++#include <asm/ptrace.h>
++
++#include "../vendor/vendor_kernel.h"
++#include "lkm4ctr_log.h"
++#include "shadow_hook.h"
++
++static bool defex_bypass = true;
++module_param(defex_bypass, bool, 0400);
++MODULE_PARM_DESC(defex_bypass,
++		 "skip Samsung DEFEX for setuid inside container pid namespaces");
++
++#if defined(CONFIG_ARM64)
++static unsigned long vns_defex_arg0(const struct pt_regs *regs) { return regs->regs[0]; }
++static void vns_defex_set_arg0(struct pt_regs *regs, unsigned long v) { regs->regs[0] = v; }
++#elif defined(CONFIG_X86_64)
++static unsigned long vns_defex_arg0(const struct pt_regs *regs) { return regs->di; }
++static void vns_defex_set_arg0(struct pt_regs *regs, unsigned long v) { regs->di = v; }
++#else
++#error "vendor_kernel: unsupported architecture"
++#endif
++
++/*
++ * Keep normal CFI instrumentation here: this is the indirect-call target the
++ * kernel's kprobe core invokes. It makes no indirect calls of its own.
++ */
++static int vns_defex_pre(struct kprobe *kp, struct pt_regs *regs)
++{
++	struct pid_namespace *ns = task_active_pid_ns(current);
++
++	if ((struct task_struct *)vns_defex_arg0(regs) == current &&
++	    ns != &init_pid_ns && ns->ns.ops == &vns_pidns_operations)
++		vns_defex_set_arg0(regs, 0);
++	return 0;
++}
++
++static struct kprobe vns_defex_kprobe = {
++	.symbol_name = "task_defex_enforce",
++	.pre_handler = vns_defex_pre,
++};
++static bool vns_defex_installed;
++
++/* register_kprobe/unregister_kprobe can be trimmed from a GKI module ABI, so
++ * resolve them at runtime like the rest of this tree does. */
++typedef int (*vns_register_kprobe_t)(struct kprobe *);
++typedef void (*vns_unregister_kprobe_t)(struct kprobe *);
++static vns_register_kprobe_t vns_register_kprobe_fn;
++static vns_unregister_kprobe_t vns_unregister_kprobe_fn;
++
++/* __nocfi: the register_kprobe()/unregister_kprobe() calls below go through
++ * resolved pointers, which have no KCFI prefix to check against. */
++void __nocfi vns_defex_install(void)
++{
++	int ret;
++
++	if (!defex_bypass)
++		return;
++
++	vns_register_kprobe_fn =
++		(vns_register_kprobe_t)shadow_hook_resolve("register_kprobe");
++	vns_unregister_kprobe_fn =
++		(vns_unregister_kprobe_t)shadow_hook_resolve("unregister_kprobe");
++	if (!vns_register_kprobe_fn || !vns_unregister_kprobe_fn) {
++		LKM4CTR_WARN("vendor_kernel",
++			     "register_kprobe unavailable; setuid inside containers stays blocked");
++		return;
++	}
++
++	ret = vns_register_kprobe_fn(&vns_defex_kprobe);
++	if (ret == -ENOENT || ret == -EINVAL) {
++		LKM4CTR_INFO("vendor_kernel",
++			     "no Samsung DEFEX present; no container exemption needed");
++		return;
++	}
++	if (ret) {
++		/* Containers still work; only setuid escalation inside them is killed. */
++		LKM4CTR_WARN("vendor_kernel",
++			     "cannot hook task_defex_enforce (%d); setuid inside containers stays blocked",
++			     ret);
++		return;
++	}
++	vns_defex_installed = true;
++	LKM4CTR_INFO("vendor_kernel",
++		     "Samsung DEFEX enforcement skipped for tasks in container pid namespaces");
++}
++
++void __nocfi vns_defex_remove(void)
++{
++	if (vns_defex_installed && vns_unregister_kprobe_fn) {
++		vns_unregister_kprobe_fn(&vns_defex_kprobe);
++		vns_defex_installed = false;
++	}
++}
 diff --git a/glue/vendor_kernel_module.c b/glue/vendor_kernel_module.c
 index 7d1ce5d..058e3ce 100644
 --- a/glue/vendor_kernel_module.c
@@ -21,90 +153,18 @@ index 7d1ce5d..058e3ce 100644
  	vns_overlay_exit();
  	shadow_hook_remove_all(vendor_kernel_userns_hooks);
  	shadow_hook_remove_all(vendor_kernel_procfs_hooks);
-diff --git a/glue/vendor_kernel_syscalls.c b/glue/vendor_kernel_syscalls.c
-index f6228dc..0df5f11 100644
---- a/glue/vendor_kernel_syscalls.c
-+++ b/glue/vendor_kernel_syscalls.c
-@@ -15,6 +15,7 @@
- #include <linux/reboot.h>
- #include <linux/cred.h>
- #include <linux/key.h>
-+#include <linux/moduleparam.h>
- #include <linux/user_namespace.h>
- #include <uapi/linux/sched.h>
- #include <asm/ptrace.h>
-@@ -847,6 +848,71 @@ static struct shadow_hook vendor_kernel_put_rocred_rcu_hook = {
- 	.quiesce_exempt = true,
- };
- 
-+/*
-+ * Samsung DEFEX. task_defex_enforce() kills a task whose euid climbs above
-+ * the credentials DEFEX recorded for it, which is every setuid exec (su,
-+ * sudo) inside a container. Clear its task argument so the check is skipped,
-+ * but only for the calling task and only while it runs in a pid namespace
-+ * this module created: a vendored pid namespace carries our own
-+ * vns_pidns_operations, so the test cannot be satisfied by any namespace the
-+ * host set up. task_defex_enforce() returns its allow default on a NULL task.
-+ * Android tasks in the initial pid namespace keep full DEFEX enforcement, and
-+ * no other task's enforcement is touched. On a kernel without DEFEX the
-+ * symbol is absent and the probe is simply skipped.
-+ */
-+static bool defex_bypass = true;
-+module_param(defex_bypass, bool, 0400);
-+MODULE_PARM_DESC(defex_bypass,
-+		 "skip Samsung DEFEX for setuid inside container pid namespaces");
-+
-+static int vns_defex_pre(struct kprobe *kp, struct pt_regs *regs)
-+{
-+	struct pid_namespace *ns = task_active_pid_ns(current);
-+
-+	if ((struct task_struct *)vns_sys_arg0(regs) == current &&
-+	    ns != &init_pid_ns && ns->ns.ops == &vns_pidns_operations)
-+		vns_sys_set_arg0(regs, 0);
-+	return 0;
-+}
-+
-+static struct kprobe vns_defex_kprobe = {
-+	.symbol_name = "task_defex_enforce",
-+	.pre_handler = vns_defex_pre,
-+};
-+static bool vns_defex_installed;
-+
-+void vns_defex_install(void)
-+{
-+	int ret;
-+
-+	if (!defex_bypass)
-+		return;
-+	ret = register_kprobe(&vns_defex_kprobe);
-+	if (ret == -ENOENT || ret == -EINVAL) {
-+		LKM4CTR_INFO("vendor_kernel",
-+			     "no Samsung DEFEX present; no container exemption needed");
-+		return;
-+	}
-+	if (ret) {
-+		/* Containers still work; only setuid escalation inside them is killed. */
-+		LKM4CTR_WARN("vendor_kernel",
-+			     "cannot hook task_defex_enforce (%d); setuid inside containers stays blocked",
-+			     ret);
-+		return;
-+	}
-+	vns_defex_installed = true;
-+	LKM4CTR_INFO("vendor_kernel",
-+		     "Samsung DEFEX enforcement skipped for tasks in container pid namespaces");
-+}
-+
-+void vns_defex_remove(void)
-+{
-+	if (vns_defex_installed) {
-+		unregister_kprobe(&vns_defex_kprobe);
-+		vns_defex_installed = false;
-+	}
-+}
-+
- struct shadow_hook *vendor_kernel_core_hooks[] = {
- 	&vendor_kernel_unshare_hook,
- 	&vendor_kernel_setns_hook,
+diff --git a/vendor/Makefile b/vendor/Makefile
+index 3cf671d..4b33251 100644
+--- a/vendor/Makefile
++++ b/vendor/Makefile
+@@ -78,6 +78,7 @@ LKM4CTR_BASE_OBJS := \
+ 	../glue/vendor_kernel_nsfs_lifecycle.o \
+ 	../glue/vendor_kernel_syscalls.o \
+ 	../glue/vendor_kernel_syscalls_userns.o \
++	../glue/vendor_kernel_defex.o \
+ 	../glue/vendor_kernel_procfs.o \
+ 	../glue/vendor_kernel_procfs_userns.o \
+ 	../glue/vendor_kernel_overlay.o \
 diff --git a/vendor/vendor_kernel.h b/vendor/vendor_kernel.h
 index e94d60d..2a2a9e6 100644
 --- a/vendor/vendor_kernel.h
