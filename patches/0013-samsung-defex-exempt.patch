@@ -1,0 +1,120 @@
+diff --git a/glue/vendor_kernel_module.c b/glue/vendor_kernel_module.c
+index 7d1ce5d..058e3ce 100644
+--- a/glue/vendor_kernel_module.c
++++ b/glue/vendor_kernel_module.c
+@@ -459,6 +459,10 @@ int vendor_kernel_init(void)
+ 	vns_nsproxy_stop_abort();
+ 	vns_mqueue_dev_ensure();
+ 
++	/* Samsung DEFEX exemption for setuid inside container pid namespaces;
++	 * best-effort, never fails module load. */
++	vns_defex_install();
++
+ 	/* Open user-namespace creation only after every required hook is live. */
+ 	vns_user_ns_stop_abort();
+ 	vendor_kernel_enabled = true;
+@@ -640,6 +644,7 @@ static int __vendor_kernel_exit(bool module_exit)
+ 	}
+ 
+ 	vendor_kernel_enabled = false;
++	vns_defex_remove();
+ 	vns_overlay_exit();
+ 	shadow_hook_remove_all(vendor_kernel_userns_hooks);
+ 	shadow_hook_remove_all(vendor_kernel_procfs_hooks);
+diff --git a/glue/vendor_kernel_syscalls.c b/glue/vendor_kernel_syscalls.c
+index f6228dc..0df5f11 100644
+--- a/glue/vendor_kernel_syscalls.c
++++ b/glue/vendor_kernel_syscalls.c
+@@ -15,6 +15,7 @@
+ #include <linux/reboot.h>
+ #include <linux/cred.h>
+ #include <linux/key.h>
++#include <linux/moduleparam.h>
+ #include <linux/user_namespace.h>
+ #include <uapi/linux/sched.h>
+ #include <asm/ptrace.h>
+@@ -847,6 +848,71 @@ static struct shadow_hook vendor_kernel_put_rocred_rcu_hook = {
+ 	.quiesce_exempt = true,
+ };
+ 
++/*
++ * Samsung DEFEX. task_defex_enforce() kills a task whose euid climbs above
++ * the credentials DEFEX recorded for it, which is every setuid exec (su,
++ * sudo) inside a container. Clear its task argument so the check is skipped,
++ * but only for the calling task and only while it runs in a pid namespace
++ * this module created: a vendored pid namespace carries our own
++ * vns_pidns_operations, so the test cannot be satisfied by any namespace the
++ * host set up. task_defex_enforce() returns its allow default on a NULL task.
++ * Android tasks in the initial pid namespace keep full DEFEX enforcement, and
++ * no other task's enforcement is touched. On a kernel without DEFEX the
++ * symbol is absent and the probe is simply skipped.
++ */
++static bool defex_bypass = true;
++module_param(defex_bypass, bool, 0400);
++MODULE_PARM_DESC(defex_bypass,
++		 "skip Samsung DEFEX for setuid inside container pid namespaces");
++
++static int vns_defex_pre(struct kprobe *kp, struct pt_regs *regs)
++{
++	struct pid_namespace *ns = task_active_pid_ns(current);
++
++	if ((struct task_struct *)vns_sys_arg0(regs) == current &&
++	    ns != &init_pid_ns && ns->ns.ops == &vns_pidns_operations)
++		vns_sys_set_arg0(regs, 0);
++	return 0;
++}
++
++static struct kprobe vns_defex_kprobe = {
++	.symbol_name = "task_defex_enforce",
++	.pre_handler = vns_defex_pre,
++};
++static bool vns_defex_installed;
++
++void vns_defex_install(void)
++{
++	int ret;
++
++	if (!defex_bypass)
++		return;
++	ret = register_kprobe(&vns_defex_kprobe);
++	if (ret == -ENOENT || ret == -EINVAL) {
++		LKM4CTR_INFO("vendor_kernel",
++			     "no Samsung DEFEX present; no container exemption needed");
++		return;
++	}
++	if (ret) {
++		/* Containers still work; only setuid escalation inside them is killed. */
++		LKM4CTR_WARN("vendor_kernel",
++			     "cannot hook task_defex_enforce (%d); setuid inside containers stays blocked",
++			     ret);
++		return;
++	}
++	vns_defex_installed = true;
++	LKM4CTR_INFO("vendor_kernel",
++		     "Samsung DEFEX enforcement skipped for tasks in container pid namespaces");
++}
++
++void vns_defex_remove(void)
++{
++	if (vns_defex_installed) {
++		unregister_kprobe(&vns_defex_kprobe);
++		vns_defex_installed = false;
++	}
++}
++
+ struct shadow_hook *vendor_kernel_core_hooks[] = {
+ 	&vendor_kernel_unshare_hook,
+ 	&vendor_kernel_setns_hook,
+diff --git a/vendor/vendor_kernel.h b/vendor/vendor_kernel.h
+index e94d60d..2a2a9e6 100644
+--- a/vendor/vendor_kernel.h
++++ b/vendor/vendor_kernel.h
+@@ -437,6 +437,8 @@ void vns_put_pid_ns(struct pid_namespace *ns);
+ void vns_zap_pid_ns_processes(struct pid_namespace *pid_ns);
+ int vns_reboot_pid_ns(struct pid_namespace *pid_ns, int cmd);
+ extern const struct proc_ns_operations vns_pidns_operations;
++void vns_defex_install(void);
++void vns_defex_remove(void);
+ extern const struct proc_ns_operations vns_pidns_for_children_operations;
+ void vns_pid_ns_init(void);
+ 
