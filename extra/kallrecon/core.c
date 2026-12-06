@@ -8,6 +8,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/kallsyms.h>
+#include <linux/kprobes.h>
 #include <linux/version.h>
 #include "core.h"
 #include "ks_dbg.h"
@@ -40,6 +41,77 @@ unsigned long (*kallrecon_module_klp)(const char *name); /* experimental, may be
 
 static DEFINE_MUTEX(ks_lock);
 static int ks_done;
+
+/*
+ * Scan-free resolver. The discover path below reconstructs the kallsyms
+ * tables by reading kernel memory directly. On a kernel whose hypervisor
+ * write- and read-protects parts of the kernel image (Samsung uH/RKP at
+ * EL2), a read that lands on a stage-2 protected page traps into EL2 and
+ * does not return; copy_from_kernel_nofault only fixes up EL1 faults, so
+ * the core hangs there (observed as an all-core hardlockup/watchdog reset
+ * on a Galaxy S24 the moment a KallRecon module was insmod'd).
+ *
+ * Prefer the kernel's own symbol resolver instead: a throwaway kretprobe
+ * resolves @symbol_name into kp.addr through the in-kernel table walker,
+ * with no raw memory scan on our side. This mirrors the resolver the
+ * namespace module (lkm4ctr) already uses successfully on this exact
+ * device. kr_real_klp is the resolved kallsyms_lookup_name, reused for
+ * every later lookup so only one probe is ever armed.
+ */
+int kr_scanless;
+static unsigned long (*kr_real_klp)(const char *name);
+
+static int kr_kret_noop(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	(void)ri;
+	(void)regs;
+	return 0;
+}
+
+static unsigned long kr_kretprobe_addr(const char *name)
+{
+	struct kretprobe rp;
+	unsigned long addr;
+	int ret;
+
+	memset(&rp, 0, sizeof(rp));
+	rp.kp.symbol_name = name;
+	rp.handler = kr_kret_noop;
+	rp.maxactive = 1;
+
+	/* register_kretprobe() fills kp.addr from symbol_name before it can
+	 * reject a non-probeable target, so the address is valid even on
+	 * error. Only unregister when it actually armed. */
+	ret = register_kretprobe(&rp);
+	addr = (unsigned long)rp.kp.addr;
+	if (ret >= 0)
+		unregister_kretprobe(&rp);
+	return addr;
+}
+
+static unsigned long kr_direct_resolve(const char *name)
+{
+	unsigned long a = 0;
+
+	if (kr_real_klp)
+		a = kr_real_klp(name);
+	if (!a)
+		a = kr_kretprobe_addr(name);
+	return a;
+}
+
+static bool kr_bootstrap_scanless(void)
+{
+	unsigned long addr;
+
+	if (kr_real_klp)
+		return true;
+	addr = kr_kretprobe_addr("kallsyms_lookup_name");
+	if (!addr)
+		return false;
+	kr_real_klp = (unsigned long (*)(const char *))addr;
+	return true;
+}
 
 static int ks_layout_ready(void)
 {
@@ -89,6 +161,16 @@ void find_kallsyms_base(void)
 {
 	mutex_lock(&ks_lock);
 	if (!ks_done) {
+		/* Try the scan-free kprobe resolver first. If it works we
+		 * never touch the memory scanner, which is what hangs at EL2
+		 * on uH/RKP kernels. */
+		if (kr_bootstrap_scanless()) {
+			kallrecon_klp = kr_direct_resolve;
+			kr_scanless = 1;
+			ks_done = 1;
+			mutex_unlock(&ks_lock);
+			return;
+		}
 		kr_discover_reset();
 		if (ks_discover_once()) {
 			ks_done = 1;
@@ -104,6 +186,16 @@ int kallrecon_retry(void)
 	int ready;
 
 	mutex_lock(&ks_lock);
+	if (kr_scanless || kr_bootstrap_scanless()) {
+		/* scan-free mode: never fall into the memory scanner */
+		if (!kallrecon_klp)
+			kallrecon_klp = kr_direct_resolve;
+		kr_scanless = 1;
+		ks_done = 1;
+		ready = kallrecon_klp != NULL;
+		mutex_unlock(&ks_lock);
+		return ready;
+	}
 	if (!ks_layout_ready()) {
 		kr_discover_reset();
 		if (!ks_discover_once()) {

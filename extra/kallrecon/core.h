@@ -45,6 +45,7 @@ struct kallrecon_scan_range {
 	unsigned long hi;
 };
 
+extern int kr_scanless;	/* non-zero once the scan-free kprobe resolver is in use */
 extern unsigned long (*kallrecon_klp)(const char *name);
 #ifdef KALLRECON_MODULE_LOOKUP
 extern unsigned long (*kallrecon_module_klp)(const char *name); /* experimental, may be unstable */

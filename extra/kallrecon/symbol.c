@@ -493,6 +493,12 @@ static unsigned long name_to_addr_linear(const char *name)
 
 unsigned long kallsyms_name_to_addr(const char *name)
 {
+	/* In scan-free mode the layout tables were never discovered, so the
+	 * linear/seqs walks below would read uninitialised globals. Route
+	 * through the kprobe-backed resolver (kallrecon_klp) instead. */
+	if (kr_scanless)
+		return kallrecon_klp ? kallrecon_klp(name) : 0;
+
 	if (!klseqs_addr) {
 #ifdef KALLRECON_MODULE_LOOKUP
 		unsigned long addr = name_to_addr_linear(name);
