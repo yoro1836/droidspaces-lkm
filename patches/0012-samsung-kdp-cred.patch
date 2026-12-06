@@ -1,5 +1,5 @@
 diff --git a/glue/vendor_kernel_syscalls.c b/glue/vendor_kernel_syscalls.c
-index 9334b4c..711eb6d 100644
+index 9334b4c..f6228dc 100644
 --- a/glue/vendor_kernel_syscalls.c
 +++ b/glue/vendor_kernel_syscalls.c
 @@ -13,6 +13,9 @@
@@ -12,7 +12,21 @@ index 9334b4c..711eb6d 100644
  #include <uapi/linux/sched.h>
  #include <asm/ptrace.h>
  
-@@ -360,6 +363,114 @@ static long vendor_kernel_hook_vfork(const struct pt_regs *regs)
+@@ -103,6 +106,13 @@ static const char * const vendor_kernel_copy_namespaces_names[] = {
+ static const char * const vendor_kernel_copy_creds_names[] = {
+ 	"copy_creds", NULL,
+ };
++/* Samsung KDP only; elsewhere these are absent and the install skips them */
++static const char * const vendor_kernel_prepare_ro_creds_names[] = {
++	"prepare_ro_creds", NULL,
++};
++static const char * const vendor_kernel_put_rocred_rcu_names[] = {
++	"put_rocred_rcu", NULL,
++};
+ static const char * const vendor_kernel_mount_capable_names[] = {
+ 	"mount_capable", NULL,
+ };
+@@ -360,6 +370,153 @@ static long vendor_kernel_hook_vfork(const struct pt_regs *regs)
  	return ret;
  }
  
@@ -36,31 +50,78 @@ index 9334b4c..711eb6d 100644
 + *
 + * The fix moves the user-ns creation to the copy_creds stage, onto the fresh
 + * unsealed cred, before the seal, exactly as the vendor's own
-+ * copy_creds(CLONE_NEWUSER) path does. The seal hands back a new cred object,
-+ * so the port's cred->user_ns accounting entry is moved off the pre-seal cred
-+ * and onto the sealed one.
++ * copy_creds(CLONE_NEWUSER) path does.
++ *
++ * Sealing also breaks the port's cred->user_ns accounting, which lives on the
++ * prepare_creds and put_cred_rcu hooks. The seal (in copy_creds, commit_creds
++ * and override_creds alike) is a new cred object made by prepare_ro_creds,
++ * and a sealed cred is freed by put_rocred_rcu, which put_cred_rcu never
++ * sees. So both get the same pair of hooks: the sealed copy takes its own
++ * reference on a vendored user ns, and drops it when it is freed. Without
++ * them commit_creds (unshare, setuid, setns) frees the unsealed cred and with
++ * it the only reference to the ns the task now runs in, and a freed sealed
++ * cred leaves a stale entry that fails a later fork at the same address.
 + */
 +#define VNS_KDP_CMD_COPY_CREDS 0
 +
-+static bool vns_kdp_resolved;
-+static bool vns_kdp_on;
-+static struct cred *(*vns_kdp_prepare_ro_creds)(struct cred *old, int cmd, u64 p);
-+static long (*vns_kdp_inc_rlimit_ucounts)(struct ucounts *ucounts, int type, long v);
++/* drivers/uh/kdp.c: the rcu head of a sealed cred, kept next to its usage
++ * counter, with a back pointer to the cred it frees. */
++struct vns_ro_rcu_head {
++	union {
++		int non_rcu;
++		struct rcu_head rcu;
++	};
++	void *bp_cred;
++};
 +
++static struct cred *(*real_prepare_ro_creds)(struct cred *old, int cmd, u64 p);
++static void (*real_put_rocred_rcu)(struct rcu_head *rcu);
++static long (*vns_kdp_inc_rlimit_ucounts)(struct ucounts *ucounts, int type, long v);
++static int vns_kdp_state = -1;	/* -1 unresolved, 0 off, 1 on */
++
++/* The vendor's own switch; the sealing hooks are only meaningful under it. */
++static bool vns_kdp_enabled(void)
++{
++	if (READ_ONCE(vns_kdp_state) < 0) {
++		bool *enable = (bool *)shadow_hook_resolve("kdp_enable");
++
++		vns_kdp_inc_rlimit_ucounts =
++			(void *)shadow_hook_resolve("inc_rlimit_ucounts");
++		WRITE_ONCE(vns_kdp_state, enable && *enable);
++	}
++	return READ_ONCE(vns_kdp_state) > 0;
++}
++
++/* vendor_kernel_required_lifecycle_hooks_ready() refuses to start on a KDP
++ * kernel where any of these is missing, so past module start this is the
++ * vendor flag alone. */
 +static bool vns_kdp_active(void)
 +{
-+	if (!READ_ONCE(vns_kdp_resolved)) {
-+		bool *enable = (bool *)shadow_hook_resolve("kdp_enable");
-+		void *ro = (void *)shadow_hook_resolve("prepare_ro_creds");
-+		void *inc = (void *)shadow_hook_resolve("inc_rlimit_ucounts");
++	return vns_kdp_enabled() && real_prepare_ro_creds &&
++	       real_put_rocred_rcu && vns_kdp_inc_rlimit_ucounts;
++}
 +
-+		vns_kdp_prepare_ro_creds = ro;
-+		vns_kdp_inc_rlimit_ucounts = inc;
-+		WRITE_ONCE(vns_kdp_on, enable && *enable && ro && inc &&
-+					real_prepare_creds);
-+		WRITE_ONCE(vns_kdp_resolved, true);
-+	}
-+	return READ_ONCE(vns_kdp_on);
++static struct cred *vendor_kernel_hook_prepare_ro_creds(struct cred *old,
++							int cmd, u64 p)
++{
++	struct cred *ro = real_prepare_ro_creds(old, cmd, p);
++
++	if (ro && vns_user_ns_cred_get(ro))
++		LKM4CTR_ERR("vendor_kernel",
++			    "could not account vendored user namespace on sealed credentials %p; retaining a fail-safe reference",
++			    ro);
++	return ro;
++}
++
++static void vendor_kernel_hook_put_rocred_rcu(struct rcu_head *rcu)
++{
++	/* read the back pointer before the real callback frees it */
++	struct cred *cred = container_of(rcu, struct vns_ro_rcu_head, rcu)->bp_cred;
++	struct user_namespace *user_ns = vns_user_ns_cred_detach(cred);
++
++	real_put_rocred_rcu(rcu);
++	if (user_ns)
++		vns_put_user_ns(user_ns);
 +}
 +
 +/*
@@ -73,7 +134,6 @@ index 9334b4c..711eb6d 100644
 +static int vns_kdp_copy_creds_newuser(struct task_struct *task)
 +{
 +	struct cred *new, *sealed;
-+	struct user_namespace *ns;
 +	int ret;
 +
 +#ifdef CONFIG_KEYS_REQUEST_CACHE
@@ -104,18 +164,11 @@ index 9334b4c..711eb6d 100644
 +	key_put(new->process_keyring);
 +	new->process_keyring = NULL;
 +#endif
-+	/*
-+	 * The seal returns a new cred object. Pull the ns accounting entry off
-+	 * the unsealed cred before put_cred(new) below frees it, and re-attach
-+	 * it to the sealed cred, or the put would drop the ns the sealed cred
-+	 * now carries (use-after-free on cred->user_ns).
-+	 */
-+	ns = vns_user_ns_cred_detach(new);
-+	sealed = vns_kdp_prepare_ro_creds(new, VNS_KDP_CMD_COPY_CREDS,
-+					  (u64)(uintptr_t)task);
++	/* the sealed copy takes its own ns reference in the hook; the put
++	 * drops the unsealed cred's */
++	sealed = vendor_kernel_hook_prepare_ro_creds(new, VNS_KDP_CMD_COPY_CREDS,
++						     (u64)(uintptr_t)task);
 +	task->cred = task->real_cred = sealed;
-+	if (ns)
-+		vns_user_ns_cred_adopt(sealed, ns, false);
 +	vns_kdp_inc_rlimit_ucounts(sealed->ucounts, UCOUNT_RLIMIT_NPROC, 1);
 +	put_cred(new);
 +	return 0;
@@ -127,7 +180,7 @@ index 9334b4c..711eb6d 100644
  static int vendor_kernel_hook_copy_namespaces(
  #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
  	u64 flags,
-@@ -384,9 +495,16 @@ static int vendor_kernel_hook_copy_namespaces(
+@@ -384,9 +541,16 @@ static int vendor_kernel_hook_copy_namespaces(
  		err = vns_user_ns_cred_get(task->cred);
  		if (err)
  			return err;
@@ -147,7 +200,7 @@ index 9334b4c..711eb6d 100644
  	}
  
  	new_nsproxy = vns_copy_namespaces(vns_flags, task);
-@@ -406,11 +524,15 @@ static int vendor_kernel_hook_copy_creds(
+@@ -406,11 +570,15 @@ static int vendor_kernel_hook_copy_creds(
  {
  	int err;
  
@@ -167,3 +220,50 @@ index 9334b4c..711eb6d 100644
  	if (err)
  		return err;
  	return vns_user_ns_cred_get(task->cred);
+@@ -664,6 +832,20 @@ static struct shadow_hook vendor_kernel_copy_creds_hook =
+ 	.owner = THIS_MODULE,
+ 	.quiesce_exempt = true,
+ };
++static struct shadow_hook vendor_kernel_prepare_ro_creds_hook = {
++	.names = vendor_kernel_prepare_ro_creds_names,
++	.function = vendor_kernel_hook_prepare_ro_creds,
++	.original = &real_prepare_ro_creds,
++	.owner = THIS_MODULE,
++	.quiesce_exempt = true,
++};
++static struct shadow_hook vendor_kernel_put_rocred_rcu_hook = {
++	.names = vendor_kernel_put_rocred_rcu_names,
++	.function = vendor_kernel_hook_put_rocred_rcu,
++	.original = &real_put_rocred_rcu,
++	.owner = THIS_MODULE,
++	.quiesce_exempt = true,
++};
+ 
+ struct shadow_hook *vendor_kernel_core_hooks[] = {
+ 	&vendor_kernel_unshare_hook,
+@@ -681,6 +863,8 @@ struct shadow_hook *vendor_kernel_core_hooks[] = {
+ 	&vendor_kernel_copy_namespaces_hook,
+ 	&vendor_kernel_copy_creds_hook,
+ 	&vendor_kernel_mount_capable_hook,
++	&vendor_kernel_prepare_ro_creds_hook,
++	&vendor_kernel_put_rocred_rcu_hook,
+ 	NULL,
+ };
+ 
+@@ -712,6 +896,16 @@ bool vendor_kernel_required_lifecycle_hooks_ready(void)
+ 	if (native_userns)
+ 		return vk_hook_ready(&vendor_kernel_put_user_ns_hook);
+ 
++	/*
++	 * On a KDP kernel a CLONE_NEWUSER fork without these would write the
++	 * user ns into a sealed cred and reset the device, so refuse to start.
++	 */
++	if (vns_kdp_enabled() &&
++	    (!vk_hook_ready(&vendor_kernel_prepare_ro_creds_hook) ||
++	     !vk_hook_ready(&vendor_kernel_put_rocred_rcu_hook) ||
++	     !vns_kdp_inc_rlimit_ucounts))
++		return false;
++
+ 	return vk_hook_ready(&vendor_kernel_prepare_creds_hook) &&
+ 	       vk_hook_ready(&vendor_kernel_prepare_kernel_cred_hook) &&
+ 	       vk_hook_ready(&vendor_kernel_copy_creds_hook) &&
