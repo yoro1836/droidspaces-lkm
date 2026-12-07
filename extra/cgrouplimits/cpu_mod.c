@@ -881,7 +881,7 @@ static int __init droid_lkm_cpu_init(void)
 	int ret;
 
 	find_kallsyms_base();
-	if (!klnum_val || !kallrecon_klp) {
+	if (!kallrecon_klp) {
 		cpu_err("kallsyms recovery failed\n");
 		return -ENODATA;
 	}

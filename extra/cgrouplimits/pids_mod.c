@@ -1144,7 +1144,7 @@ static int __init droid_lkm_pids_init(void)
 
 	/* KallRecon 初始化 */
 	find_kallsyms_base();
-	if (!klnum_val || !kallrecon_klp) {
+	if (!kallrecon_klp) {
 		pids_err("kallsyms recovery failed\n");
 		return -ENODATA;
 	}

@@ -68,7 +68,7 @@ int __init droid_nat_shim_resolve(void)
 	int i, miss = 0, hard = 0;
 
 	find_kallsyms_base();
-	if (!klnum_val || !kallrecon_klp) {
+	if (!kallrecon_klp) {
 		pr_err("[ip6t-nat-shim] kallsyms recovery failed\n");
 		return -ENODATA;
 	}
