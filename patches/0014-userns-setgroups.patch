@@ -1,0 +1,155 @@
+diff --git a/glue/vendor_kernel_syscalls_userns.c b/glue/vendor_kernel_syscalls_userns.c
+index afbac4d..adf58c9 100644
+--- a/glue/vendor_kernel_syscalls_userns.c
++++ b/glue/vendor_kernel_syscalls_userns.c
+@@ -46,6 +46,8 @@
+ #include <linux/uaccess.h>
+ #include <linux/cred.h>
+ #include <linux/uidgid.h>
++#include <linux/capability.h>
++#include <linux/limits.h>
+ #include <asm/ptrace.h>
+ 
+ #include "../vendor/vendor_kernel.h"
+@@ -63,6 +65,8 @@ static long (*real_sys_setreuid)(const struct pt_regs *regs);
+ static long (*real_sys_setregid)(const struct pt_regs *regs);
+ static long (*real_sys_setresuid)(const struct pt_regs *regs);
+ static long (*real_sys_setresgid)(const struct pt_regs *regs);
++static long (*real_sys_setgroups)(const struct pt_regs *regs);
++static long (*real_sys_getgroups)(const struct pt_regs *regs);
+ 
+ #define VNS_USERNS_SYSCALL_NAMES(sym) \
+ 	{ "__arm64_sys_" sym, "__x64_sys_" sym, "sys_" sym, NULL, }
+@@ -79,6 +83,8 @@ static const char * const vendor_kernel_setreuid_names[] = VNS_USERNS_SYSCALL_NA
+ static const char * const vendor_kernel_setregid_names[] = VNS_USERNS_SYSCALL_NAMES("setregid");
+ static const char * const vendor_kernel_setresuid_names[] = VNS_USERNS_SYSCALL_NAMES("setresuid");
+ static const char * const vendor_kernel_setresgid_names[] = VNS_USERNS_SYSCALL_NAMES("setresgid");
++static const char * const vendor_kernel_setgroups_names[] = VNS_USERNS_SYSCALL_NAMES("setgroups");
++static const char * const vendor_kernel_getgroups_names[] = VNS_USERNS_SYSCALL_NAMES("getgroups");
+ 
+ #if defined(CONFIG_ARM64)
+ static unsigned long vns_userns_arg0(const struct pt_regs *regs) { return regs->regs[0]; }
+@@ -350,6 +356,104 @@ static long vendor_kernel_hook_setresgid(const struct pt_regs *regs)
+ 	return real_sys_setresgid(&regs_copy);
+ }
+ 
++/*
++ * setgroups/getgroups. The real may_setgroups() checks CAP_SETGID in
++ * current_user_ns(), which CONFIG_USER_NS=n pins to init_user_ns, so root in a
++ * vendored user ns always got EPERM, and the gids it passed would be taken
++ * raw. This does what a CONFIG_USER_NS=y kernel does: the capability and the
++ * setgroups policy are checked in the caller's own namespace and the list is
++ * mapped up. The group helpers are not in every KMI symbol list, so they are
++ * resolved, and a kernel without them keeps refusing.
++ */
++static struct group_info *(*vns_groups_alloc)(int gidsetsize);
++static void (*vns_groups_sort)(struct group_info *gi);
++static int (*vns_set_current_groups)(struct group_info *gi);
++static void (*vns_groups_free_fn)(struct group_info *gi);
++static int vns_groups_state;	/* 0 unresolved, 1 ready, -1 missing */
++
++/* put_group_info() below expands to groups_free() */
++#define groups_free(gi) vns_groups_free_fn(gi)
++
++static bool vns_groups_ready(void)
++{
++	int state = smp_load_acquire(&vns_groups_state);
++
++	if (!state) {
++		vns_groups_alloc = (void *)shadow_hook_resolve("groups_alloc");
++		vns_groups_sort = (void *)shadow_hook_resolve("groups_sort");
++		vns_set_current_groups = (void *)shadow_hook_resolve("set_current_groups");
++		vns_groups_free_fn = (void *)shadow_hook_resolve("groups_free");
++		state = vns_groups_alloc && vns_groups_sort &&
++			vns_set_current_groups && vns_groups_free_fn ? 1 : -1;
++		smp_store_release(&vns_groups_state, state);
++	}
++	return state > 0;
++}
++
++static long vendor_kernel_hook_setgroups(const struct pt_regs *regs)
++{
++	struct user_namespace *ns = vns_current_user_ns();
++	int n = (int)vns_userns_arg0(regs);
++	gid_t __user *list = (gid_t __user *)vns_userns_arg1(regs);
++	struct group_info *gi;
++	long ret = 0;
++	int i;
++
++	if (ns == vns_real_init_user_ns)
++		return real_sys_setgroups(regs);
++
++	if (!vns_groups_ready() || !ns_capable(ns, CAP_SETGID) ||
++	    !vns_userns_may_setgroups(ns))
++		return -EPERM;
++	if ((unsigned int)n > NGROUPS_MAX)
++		return -EINVAL;
++
++	gi = vns_groups_alloc(n);
++	if (!gi)
++		return -ENOMEM;
++	for (i = 0; i < n; i++) {
++		gid_t gid;
++		kgid_t k;
++
++		if (get_user(gid, list + i)) {
++			ret = -EFAULT;
++			goto out;
++		}
++		k = vns_make_kgid(ns, gid);
++		if (!gid_valid(k)) {
++			ret = -EINVAL;
++			goto out;
++		}
++		gi->gid[i] = k;
++	}
++	vns_groups_sort(gi);
++	ret = vns_set_current_groups(gi);
++out:
++	put_group_info(gi);
++	return ret;
++}
++
++/* The real call writes host gids; show them as the namespace sees them. */
++static long vendor_kernel_hook_getgroups(const struct pt_regs *regs)
++{
++	long ret = real_sys_getgroups(regs);
++	struct user_namespace *ns = vns_current_user_ns();
++	gid_t __user *list = (gid_t __user *)vns_userns_arg1(regs);
++	long i;
++
++	if (ret <= 0 || !vns_userns_arg0(regs) || ns == vns_real_init_user_ns)
++		return ret;
++
++	for (i = 0; i < ret; i++) {
++		gid_t raw;
++
++		if (get_user(raw, list + i) ||
++		    put_user(vns_from_kgid_munged(ns, KGIDT_INIT(raw)), list + i))
++			return -EFAULT;
++	}
++	return ret;
++}
++
+ static struct shadow_hook vendor_kernel_getuid_hook =
+ 	SHADOW_HOOK(vendor_kernel_getuid_names, vendor_kernel_hook_getuid, &real_sys_getuid);
+ static struct shadow_hook vendor_kernel_geteuid_hook =
+@@ -374,6 +478,10 @@ static struct shadow_hook vendor_kernel_setresuid_hook =
+ 	SHADOW_HOOK(vendor_kernel_setresuid_names, vendor_kernel_hook_setresuid, &real_sys_setresuid);
+ static struct shadow_hook vendor_kernel_setresgid_hook =
+ 	SHADOW_HOOK(vendor_kernel_setresgid_names, vendor_kernel_hook_setresgid, &real_sys_setresgid);
++static struct shadow_hook vendor_kernel_setgroups_hook =
++	SHADOW_HOOK(vendor_kernel_setgroups_names, vendor_kernel_hook_setgroups, &real_sys_setgroups);
++static struct shadow_hook vendor_kernel_getgroups_hook =
++	SHADOW_HOOK(vendor_kernel_getgroups_names, vendor_kernel_hook_getgroups, &real_sys_getgroups);
+ 
+ struct shadow_hook *vendor_kernel_userns_hooks[] = {
+ 	&vendor_kernel_getuid_hook,
+@@ -388,5 +496,7 @@ struct shadow_hook *vendor_kernel_userns_hooks[] = {
+ 	&vendor_kernel_setregid_hook,
+ 	&vendor_kernel_setresuid_hook,
+ 	&vendor_kernel_setresgid_hook,
++	&vendor_kernel_setgroups_hook,
++	&vendor_kernel_getgroups_hook,
+ 	NULL,
+ };
