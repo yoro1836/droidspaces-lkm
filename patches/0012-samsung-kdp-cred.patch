@@ -1,18 +1,19 @@
 diff --git a/glue/vendor_kernel_syscalls.c b/glue/vendor_kernel_syscalls.c
-index 9334b4c..f6228dc 100644
+index 9334b4c..6e5322f 100644
 --- a/glue/vendor_kernel_syscalls.c
 +++ b/glue/vendor_kernel_syscalls.c
-@@ -13,6 +13,9 @@
+@@ -13,6 +13,10 @@
  #include <linux/pid.h>
  #include <linux/pid_namespace.h>
  #include <linux/reboot.h>
 +#include <linux/cred.h>
 +#include <linux/key.h>
 +#include <linux/user_namespace.h>
++#include <linux/sched/user.h>
  #include <uapi/linux/sched.h>
  #include <asm/ptrace.h>
  
-@@ -103,6 +106,13 @@ static const char * const vendor_kernel_copy_namespaces_names[] = {
+@@ -103,6 +107,13 @@ static const char * const vendor_kernel_copy_namespaces_names[] = {
  static const char * const vendor_kernel_copy_creds_names[] = {
  	"copy_creds", NULL,
  };
@@ -26,7 +27,7 @@ index 9334b4c..f6228dc 100644
  static const char * const vendor_kernel_mount_capable_names[] = {
  	"mount_capable", NULL,
  };
-@@ -360,6 +370,153 @@ static long vendor_kernel_hook_vfork(const struct pt_regs *regs)
+@@ -360,6 +371,167 @@ static long vendor_kernel_hook_vfork(const struct pt_regs *regs)
  	return ret;
  }
  
@@ -79,6 +80,20 @@ index 9334b4c..f6228dc 100644
 +static long (*vns_kdp_inc_rlimit_ucounts)(struct ucounts *ucounts, int type, long v);
 +static int vns_kdp_state = -1;	/* -1 unresolved, 0 off, 1 on */
 +
++/*
++ * The child's RLIMIT_NPROC charge that copy_creds() makes after the seal.
++ * Before 5.14 it sits on cred->user, which KDP does not seal, and there is no
++ * ucounts in the cred to charge.
++ */
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 14, 0)
++#define vns_kdp_nproc_ready() (vns_kdp_inc_rlimit_ucounts != NULL)
++#define vns_kdp_charge_nproc(c) \
++	vns_kdp_inc_rlimit_ucounts((c)->ucounts, UCOUNT_RLIMIT_NPROC, 1)
++#else
++#define vns_kdp_nproc_ready() true
++#define vns_kdp_charge_nproc(c) atomic_inc(&(c)->user->processes)
++#endif
++
 +/* The vendor's own switch; the sealing hooks are only meaningful under it. */
 +static bool vns_kdp_enabled(void)
 +{
@@ -98,7 +113,7 @@ index 9334b4c..f6228dc 100644
 +static bool vns_kdp_active(void)
 +{
 +	return vns_kdp_enabled() && real_prepare_ro_creds &&
-+	       real_put_rocred_rcu && vns_kdp_inc_rlimit_ucounts;
++	       real_put_rocred_rcu && vns_kdp_nproc_ready();
 +}
 +
 +static struct cred *vendor_kernel_hook_prepare_ro_creds(struct cred *old,
@@ -169,7 +184,7 @@ index 9334b4c..f6228dc 100644
 +	sealed = vendor_kernel_hook_prepare_ro_creds(new, VNS_KDP_CMD_COPY_CREDS,
 +						     (u64)(uintptr_t)task);
 +	task->cred = task->real_cred = sealed;
-+	vns_kdp_inc_rlimit_ucounts(sealed->ucounts, UCOUNT_RLIMIT_NPROC, 1);
++	vns_kdp_charge_nproc(sealed);
 +	put_cred(new);
 +	return 0;
 +put:
@@ -180,7 +195,7 @@ index 9334b4c..f6228dc 100644
  static int vendor_kernel_hook_copy_namespaces(
  #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
  	u64 flags,
-@@ -384,9 +541,16 @@ static int vendor_kernel_hook_copy_namespaces(
+@@ -384,9 +556,16 @@ static int vendor_kernel_hook_copy_namespaces(
  		err = vns_user_ns_cred_get(task->cred);
  		if (err)
  			return err;
@@ -200,7 +215,7 @@ index 9334b4c..f6228dc 100644
  	}
  
  	new_nsproxy = vns_copy_namespaces(vns_flags, task);
-@@ -406,11 +570,15 @@ static int vendor_kernel_hook_copy_creds(
+@@ -406,11 +585,15 @@ static int vendor_kernel_hook_copy_creds(
  {
  	int err;
  
@@ -220,7 +235,7 @@ index 9334b4c..f6228dc 100644
  	if (err)
  		return err;
  	return vns_user_ns_cred_get(task->cred);
-@@ -664,6 +832,20 @@ static struct shadow_hook vendor_kernel_copy_creds_hook =
+@@ -664,6 +847,20 @@ static struct shadow_hook vendor_kernel_copy_creds_hook =
  	.owner = THIS_MODULE,
  	.quiesce_exempt = true,
  };
@@ -241,7 +256,7 @@ index 9334b4c..f6228dc 100644
  
  struct shadow_hook *vendor_kernel_core_hooks[] = {
  	&vendor_kernel_unshare_hook,
-@@ -681,6 +863,8 @@ struct shadow_hook *vendor_kernel_core_hooks[] = {
+@@ -681,6 +878,8 @@ struct shadow_hook *vendor_kernel_core_hooks[] = {
  	&vendor_kernel_copy_namespaces_hook,
  	&vendor_kernel_copy_creds_hook,
  	&vendor_kernel_mount_capable_hook,
@@ -250,7 +265,7 @@ index 9334b4c..f6228dc 100644
  	NULL,
  };
  
-@@ -712,6 +896,16 @@ bool vendor_kernel_required_lifecycle_hooks_ready(void)
+@@ -712,6 +911,16 @@ bool vendor_kernel_required_lifecycle_hooks_ready(void)
  	if (native_userns)
  		return vk_hook_ready(&vendor_kernel_put_user_ns_hook);
  
@@ -261,7 +276,7 @@ index 9334b4c..f6228dc 100644
 +	if (vns_kdp_enabled() &&
 +	    (!vk_hook_ready(&vendor_kernel_prepare_ro_creds_hook) ||
 +	     !vk_hook_ready(&vendor_kernel_put_rocred_rcu_hook) ||
-+	     !vns_kdp_inc_rlimit_ucounts))
++	     !vns_kdp_nproc_ready()))
 +		return false;
 +
  	return vk_hook_ready(&vendor_kernel_prepare_creds_hook) &&
