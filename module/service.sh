@@ -517,10 +517,12 @@ load_mod() {
         printf '%s
 ' "${base}" > "$STATE_DIR/loading" 2>/dev/null
         sync
-        if [ -n "$params" ]; then
-            o=$(insmod "$k" $params 2>&1)
-        else
-            o=$(insmod "$k" 2>&1)
+        o=$(insmod "$k" $params 2>&1)
+        # Samsung 的 MODULE_SIG_PROTECT 拒收未签名模块（模块 init 不会跑），
+        # 这时交给 KernelSU 自己的加载器。
+        if ! mod_loaded "$base" && [ -x /data/adb/ksud ]; then
+            o="$o
+$(/data/adb/ksud insmod "$k" $params 2>&1)"
         fi
         out="$o"
         mod_loaded "$base"
